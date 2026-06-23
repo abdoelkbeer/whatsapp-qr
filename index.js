@@ -2,8 +2,9 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const { createClient } = require('@supabase/supabase-js');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers, fetchLatestBaileysVersion, generateWAMessageFromContent, proto } = require('baileys');
+const { default: makeWASocket, useMultiFileAuthState, makeCacheableSignalKeyStore, DisconnectReason, Browsers, fetchLatestBaileysVersion, generateWAMessageFromContent, proto } = require('baileys');
 const pino = require('pino');
+const NodeCache = require('node-cache');
 const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
@@ -95,6 +96,23 @@ async function initWhatsApp(userId, connectionId) {
 
     const sessionDir = path.join(SESSIONS_DIR, `session-${connectionId}`);
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+    const messageCache = new NodeCache({
+        stdTTL: 60 * 60 * 24,
+        checkperiod: 60 * 10,
+        useClones: false,
+        maxKeys: 10000
+    });
+    const msgRetryCounterCache = new NodeCache({
+        stdTTL: 60 * 60,
+        checkperiod: 60 * 10,
+        useClones: false
+    });
+    const messageCacheKey = (key) => `${key?.remoteJid || ''}:${key?.id || ''}`;
+    const rememberMessage = (message) => {
+        if (message?.key?.remoteJid && message?.key?.id && message?.message) {
+            messageCache.set(messageCacheKey(message.key), message.message);
+        }
+    };
 
     const { version, isLatest } = await fetchLatestBaileysVersion();
     console.log(`[WhatsApp - ${sessionKey}] using WA v${version.join('.')}, isLatest: ${isLatest}`);
@@ -102,7 +120,10 @@ async function initWhatsApp(userId, connectionId) {
 
     const sock = makeWASocket({
         version,
-        auth: state,
+        auth: {
+            creds: state.creds,
+            keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' }))
+        },
         printQRInTerminal: false,
         browser: ['Ubuntu', 'Chrome', '110.0.5481.192'],
         markOnlineOnConnect: false,
@@ -110,11 +131,20 @@ async function initWhatsApp(userId, connectionId) {
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
         retryRequestDelayMs: 2000,
+        msgRetryCounterCache,
+        maxMsgRetryCount: 5,
+        getMessage: async (key) => {
+            const cachedMessage = messageCache.get(messageCacheKey(key));
+            if (cachedMessage) {
+                console.log(`[WhatsApp - ${sessionKey}] Serving cached message ${key.id} for encryption retry`);
+            }
+            return cachedMessage || proto.Message.fromObject({});
+        },
     });
 
     // Add to sessions map
     if (!sessions.has(userId)) sessions.set(userId, []);
-    sessions.get(userId).push({ connectionId, sock });
+    sessions.get(userId).push({ connectionId, sock, rememberMessage });
 
     sock.ev.on('creds.update', saveCreds);
 
@@ -341,8 +371,9 @@ app.post('/api/whatsapp/send', async (req, res) => {
             finalMessage += '\n\nللرد، أرسل رقم الخيار المطلوب.';
         }
 
-        await target.sock.sendMessage(jid, { text: finalMessage });
-        return res.json({ success: true });
+        const sentMessage = await target.sock.sendMessage(jid, { text: finalMessage });
+        target.rememberMessage?.(sentMessage);
+        return res.json({ success: true, messageId: sentMessage?.key?.id || null });
     } catch (err) {
         console.error(`[WhatsApp - ${userId}] Send message error:`, err);
         return res.status(500).json({ error: 'Failed to send message' });
@@ -584,11 +615,15 @@ async function processMessages(messages) {
                     finalMessage += '\n\nللرد، أرسل رقم الخيار المطلوب.';
                 }
 
-                await activeSession.sock.sendMessage(jid, { text: finalMessage });
+                const sentMessage = await activeSession.sock.sendMessage(jid, { text: finalMessage });
+                activeSession.rememberMessage?.(sentMessage);
 
                 await supabase.from('message_logs').update({
                     status: 'SENT',
-                    sent_at: new Date().toISOString()
+                    sent_at: new Date().toISOString(),
+                    error_details: sentMessage?.key?.id
+                        ? JSON.stringify({ whatsapp_message_id: sentMessage.key.id, delivery_status: 'server_accepted' })
+                        : null
                 }).eq('id', id);
 
                 console.log(`[Poller] Web message ${id} sent successfully`);
